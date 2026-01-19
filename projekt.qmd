@@ -1,0 +1,214 @@
+---
+title: "Projekt MBWAD"
+format: html
+editor: visual
+---
+
+## Projekt MBWAD
+
+```{r}
+#| echo: false
+library(mbwadr)
+library(rstan)
+library(loo)
+library(tidybayes)
+library(bridgesampling)
+library(bayesplot)
+library(brms)
+library(MASS)
+library(ggplot2)
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+```
+
+```{r}
+book_banning_raw <- read.csv("book_banning.csv")
+
+df_books <- book_banning_raw |>
+  mutate(
+    state = as.factor(state),
+    # Upewniamy się, że removed jest liczbą całkowitą (dla Stana/Bernoulli)
+    removed = as.integer(removed) 
+  ) |>
+  # Wybieramy nowe nazwy kolumn z Twojego pliku
+  dplyr::select(removed, state, antifamily, homosexuality, sexexp, violence) |>
+  na.omit()
+
+head(df_books)
+```
+
+```{stan output.var="book_banning_model"}
+data {
+  int<lower=0> N;              
+  int<lower=0> J;            
+  int<lower=1, upper=J> state[N]; 
+  int<lower=0, upper=1> y[N]; 
+  vector[N] homosexuality;    
+}
+
+parameters {
+  real beta_homo;              
+  vector[J] alpha;             
+  real mu_alpha;               
+  real<lower=0> sigma_alpha;   
+}
+
+model {
+  mu_alpha ~ normal(0, 10);
+  beta_homo ~ normal(0, 5);
+  sigma_alpha ~ cauchy(0, 2); 
+  
+  alpha ~ normal(mu_alpha, sigma_alpha);
+
+  y ~ bernoulli_logit(alpha[state] + beta_homo * homosexuality);
+}
+
+generated quantities {
+  vector[N] log_lik;
+  for (n in 1:N) {
+    log_lik[n] = bernoulli_logit_lpmf(y[n] | alpha[state[n]] + beta_homo * homosexuality[n]);
+  }
+}
+
+```
+
+## Definicja modeli 
+
+$$
+\begin{aligned}
+y_i & \sim \text{Bernoulli}(p_i) \\
+\text{logit}(p_i) & = \alpha_{j[i]} + \beta_1 \cdot \text{homosexuality}_i + \beta_2 \cdot \text{sexexp}_i + \beta_3 \cdot \text{violence}_i + \beta_4 \cdot \text{antifamily}_i \\
+\alpha_j & \sim \text{Normal}(\mu_\alpha, \sigma_{state})
+\end{aligned}
+$$
+
+```{r}
+stan_data <- list(
+  N = nrow(df_books),
+  J = length(unique(df_books$state)),
+  state = as.integer(df_books$state),
+  y = df_books$removed,
+  homosexuality = as.numeric(df_books$homosexuality)
+)
+
+fit_stan <- sampling(
+  object = book_banning_model,  
+  data = stan_data,
+  iter = 4000,
+  chains = 4
+)
+
+print(fit_stan, pars = c("beta_homo", "mu_alpha", "sigma_alpha"))
+```
+
+```{r}
+fit_simple <- brm(
+  removed ~ homosexuality + sexexp + violence + antifamily,
+  data = df_books,
+  family = bernoulli(),
+  save_pars = save_pars(all = TRUE), 
+  iter = 4000,
+  file = "banning_simple_local" 
+)
+```
+
+```{r}
+fit_hier <- brm(
+  removed ~ homosexuality + sexexp + violence + antifamily + (1 | state),
+  data = df_books,
+  family = bernoulli(),
+  save_pars = save_pars(all = TRUE),
+  iter = 4000,
+  file = "banning_hier_local"
+)
+summary(fit_hier)
+```
+
+```{r}
+priors_custom <- c(
+  prior(normal(0, 2.5), class = b),        
+  prior(normal(0, 5), class = Intercept),  
+  prior(cauchy(0, 1), class = sd)          
+)
+
+fit_hier_priors <- brm(
+  removed ~ homosexuality + sexexp + violence + antifamily + (1 | state),
+  data = df_books,
+  family = bernoulli(),
+  prior = priors_custom,
+  save_pars = save_pars(all = TRUE),
+  iter = 4000,
+  file = "banning_hier_priors_local"
+)
+```
+
+```{r}
+loo_simple <- loo(fit_simple)
+loo_hier <- loo(fit_hier)
+
+loo_compare(loo_simple, loo_hier)
+```
+
+```{r}
+bayes_factor(fit_hier, fit_simple)
+```
+
+```{r}
+plot(conditional_effects(fit_hier, effects = "sexexp"), ask = FALSE)
+```
+
+## Wykresy
+
+```{r}
+mcmc_plot(fit_hier, type = "areas", variable = "^b_", regex = TRUE) +
+  geom_vline(xintercept = 0, color = "red", linetype = "dashed") +
+  ggtitle("Wpływ powodów zgłoszenia na usunięcie książki") +
+  xlab("Wielkość wpływu (skala logitowa)")
+```
+
+```{r}
+plot(conditional_effects(fit_hier), ask = FALSE)
+
+ce <- conditional_effects(fit_hier)
+
+plot(ce, plot = FALSE)[["homosexuality"]] +
+  ggtitle("Prawdopodobieństwo usunięcia a tematyka homoseksualna") +
+  ylab("Prawdopodobieństwo usunięcia (0-1)")
+```
+
+```{r}
+mcmc_plot(fit_hier, type = "intervals", variable = "^r_state", regex = TRUE) +
+  geom_vline(xintercept = 0, color = "red", linetype = "dashed") +
+  ggtitle("Restrykcyjność stanów (odchylenie od średniej)") +
+  coord_flip() 
+```
+
+```{r}
+mcmc_areas(fit_simple, pars = c("b_homosexuality", "b_sexexp"), prob = 0.8) + ggtitle("Model Prosty")
+mcmc_areas(fit_hier, pars = c("b_homosexuality", "b_sexexp"), prob = 0.8) + ggtitle("Model Hierarchiczny")
+```
+
+## Diagnostyka MCMC
+
+```{r}
+traceplot(fit_stan, pars = c("beta_homo", "mu_alpha", "sigma_alpha"), inc_warmup = FALSE)
+
+
+posterior_array <- as.array(fit_stan)
+
+mcmc_trace(posterior_array, pars = c("beta_homo", "mu_alpha", "sigma_alpha")) +
+  ggtitle("Trace plots")
+```
+
+```{r}
+mcmc_areas(
+  posterior_array, 
+  pars = c("beta_homo", "mu_alpha", "sigma_alpha"),
+  prob = 0.8 
+) + ggtitle("Areas")
+```
+
+```{r}
+mcmc_acf(posterior_array, pars = c("beta_homo", "mu_alpha", "sigma_alpha")) +
+  ggtitle("ACF")
+```
