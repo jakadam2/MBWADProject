@@ -17,6 +17,9 @@ library(bayesplot)
 library(brms)
 library(MASS)
 library(ggplot2)
+library(dplyr)
+library(bayestestR)
+
 options(mc.cores = parallel::detectCores())
 rstan_options(auto_write = TRUE)
 ```
@@ -72,7 +75,7 @@ generated quantities {
 
 ```
 
-## Definicja modeli 
+## Definicja modeli
 
 $$
 \begin{aligned}
@@ -143,11 +146,37 @@ fit_hier_priors <- brm(
 ```
 
 ```{r}
+## Analiza wrażliwości
+
+# Pobieramy estymaty z modelu domyślnego
+res_default <- as.data.frame(fixef(fit_hier))
+res_default$Model <- "Domyślne Priory"
+res_default$Parameter <- rownames(res_default)
+
+# Pobieramy estymaty z modelu z Twoimi priorami
+res_priors <- as.data.frame(fixef(fit_hier_priors))
+res_priors$Model <- "Własne Priory"
+res_priors$Parameter <- rownames(res_priors)
+
+
+rbind(res_default, res_priors) |>
+  ggplot(aes(x = Estimate, y = Parameter, color = Model)) +
+  geom_point(position = position_dodge(width = 0.5), size = 3) +
+  geom_errorbarh(aes(xmin = Q2.5, xmax = Q97.5), 
+                 position = position_dodge(width = 0.5), height = 0.2) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray") +
+  ggtitle("Czy zmiana priorów wpływa na wyniki?") +
+  theme_minimal()
+```
+
+```{r}
 loo_simple <- loo(fit_simple)
 loo_hier <- loo(fit_hier)
 
 loo_compare(loo_simple, loo_hier)
 ```
+
+Po porównaniu modelu hierarchicznego i prostego przy użyciu kryterium LOO jednoznacznie widać, że model hierarchiczny wypada znacznie lepiej. Wskazują na to wartości zawarte w tabeli, gdzie zarówno dla różnicy i błędu standardowego różnicy model hierarchiczny ma wartości 0, a błędy modelu prostego są wyraźne. Znaczy to, że uwzględnienie specyfiki poszczególnych stanów jest kluczowe dla poprawnego modelowania zjawiska cenzury książek. Model hierarchiczny lepiej przewiduje nowe dane niż model, traktujący wszystkie stany jednocześnie.
 
 ```{r}
 bayes_factor(fit_hier, fit_simple)
@@ -184,8 +213,52 @@ mcmc_plot(fit_hier, type = "intervals", variable = "^r_state", regex = TRUE) +
 ```
 
 ```{r}
-mcmc_areas(fit_simple, pars = c("b_homosexuality", "b_sexexp"), prob = 0.8) + ggtitle("Model Prosty")
-mcmc_areas(fit_hier, pars = c("b_homosexuality", "b_sexexp"), prob = 0.8) + ggtitle("Model Hierarchiczny")
+state_random_effects <- ranef(fit_hier)$state
+
+df_states <- as.data.frame(state_random_effects)
+df_states$State <- rownames(df_states)
+
+df_states_sorted <- df_states[order(df_states$Estimate.Intercept), c("State", "Estimate.Intercept", "Q2.5.Intercept", "Q97.5.Intercept")]
+
+head(df_states_sorted, 5)
+
+tail(df_states_sorted, 5)
+```
+
+Po analizie wykresu dotyczącego restrykcyjności stanów, da się zaobserwować, że istnieją stany o systematycznie większej skłonności do cenzurowania książek (te z odchyleniem dodatnim), a jednocześnie są też takie które działają wręcz przeciwnie (te odchylone ujemnie). Model wielopoziomowy jest jak najbardziej przydatny w tym przypadku. Warte uwagi jest też to, że stany które są bardziej restrykcyjne jeżeli chodzi o zakazywanie treści tj. Idaho, Kansas czy Montana są stanami typowo republikańskimi (przynajmniej w przeciągu ostatnich 20 lat), a stany takie jak Oregon, Pensylwania, Vermont czy Minnesota noszą miano demokratycznych lub tzw. swing states.
+
+```{r}
+mcmc_areas(fit_simple, pars = c("b_homosexuality", "b_sexexp", "b_violence", "b_antifamily"), prob = 0.8) + ggtitle("Model Prosty")
+mcmc_areas(fit_hier, pars = c("b_homosexuality", "b_sexexp", "b_violence", "b_antifamily"), prob = 0.8) + ggtitle("Model Hierarchiczny")
+```
+
+```{r}
+print("WYNIKI LICZBOWE: GŁÓWNE CZYNNIKI")
+fixef(fit_hier, probs = c(0.025, 0.975))
+
+hyp_results <- hypothesis(fit_hier, c("homosexuality > 0", "sexexp > 0", "violence > 0", "antifamily > 0"))
+print(hyp_results)
+```
+
+Wyniki widoczne na wykresach, jak i później w tabeli mówią jasno, jedynym czynnikiem który z pewnością może zwiększyć szanse na usunięcie książki jest obecność przemocy. Przedział ufności nie przechodzi przez 0 i jest w pełni dodatni. Dla treści seksualnych i homoseksualnych takiej pewności mieć nie możemy, z powodu przechodzenia przez 0. Za to zaskakująće jest to, że treści antyrodzinne paradoksalnie zmniejszają szansę na "zbanowanie" książki. Możliwe, że takie zgłoszenia są po prostu zbyt ogólne albo jest ich na tyle dużo, że są taśmowo odrzucane.
+
+```{r}
+## Wnioskowanie i ROPE
+
+hyp_homo <- hypothesis(fit_hier, "homosexuality > 0")
+print(hyp_homo)
+plot(hyp_homo)
+
+rope(fit_hier, range = c(-0.1, 0.1)) |> plot()
+```
+
+```{r}
+
+hyp_vio <- hypothesis(fit_hier, "violence > 0")
+print(hyp_vio)
+plot(hyp_vio)
+
+rope(fit_hier, range = c(-0.1, 0.1)) |> plot()
 ```
 
 ## Diagnostyka MCMC
@@ -200,6 +273,8 @@ mcmc_trace(posterior_array, pars = c("beta_homo", "mu_alpha", "sigma_alpha")) +
   ggtitle("Trace plots")
 ```
 
+Wykresy śladu raczej wskazują na pożądaną stacjonarność. Łańcuchy są dobrze wymieszane i oscylują wokół średniej, nie odbiegając od niej. Świadczy to o tym, że osiągnęliśmy zbieżność algorytmu próbkującego i stabliność oszacowań.
+
 ```{r}
 mcmc_areas(
   posterior_array, 
@@ -208,7 +283,18 @@ mcmc_areas(
 ) + ggtitle("Areas")
 ```
 
+Widać, że sigma_alpha odpowiedzialne za odchylenie stanów jest wyraźnie dodatnie, co wskazuje, że stany istotnie się od siebie różnią. Oczywiście, wartość mogłaby być jeszcze bardziej przesunięta w prawo, ale nawet w obecnej sytuacji jest to czynnik istotny. Parametr mu_alpha, czyli ten który odpowiada za średni poziom cenzury danego stanu jest ujemny co wskazuje, że bazowa szansa na zakazanie książki jest raczej niska.
+
 ```{r}
 mcmc_acf(posterior_array, pars = c("beta_homo", "mu_alpha", "sigma_alpha")) +
   ggtitle("ACF")
 ```
+
+Tutaj na wykresach widzimy, że w większości przypadków notujemy gwałtowny spadek korelacji już po pierwszym opóźnieniu. Wskazuje to na to, że próbki które były używane są niezleżne, a przestrzeń parametrów została efektywnie zeksplorowana.
+
+```{r}
+pp_check(fit_hier, type = "bars", ndraws = 100) + 
+  ggtitle("PPC - Wykres słupkowy")
+```
+
+Przez to, że zmienna wynikowa ma charakter binarny zdecydowaliśmy się przedstawić dopasowanie modelu na wykresie słupkowym. Po porównaniu liczebności klas obserwowanych z przewidywanymi, można powiedzieć, że model dobrze dopasowuje się do danych. Model nie wykazuje tendencji do niedoszacowania lub przeszacowania zakazywania książek.
