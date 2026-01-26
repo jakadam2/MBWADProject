@@ -19,6 +19,9 @@ library(MASS)
 library(ggplot2)
 library(dplyr)
 library(bayestestR)
+library(ggridges) 
+library(tidyr)
+library(stringr)
 
 options(mc.cores = parallel::detectCores())
 rstan_options(auto_write = TRUE)
@@ -298,3 +301,140 @@ pp_check(fit_hier, type = "bars", ndraws = 100) +
 ```
 
 Przez to, że zmienna wynikowa ma charakter binarny zdecydowaliśmy się przedstawić dopasowanie modelu na wykresie słupkowym. Po porównaniu liczebności klas obserwowanych z przewidywanymi, można powiedzieć, że model dobrze dopasowuje się do danych. Model nie wykazuje tendencji do niedoszacowania lub przeszacowania zakazywania książek.
+
+## Dalsza analiza
+
+### Dodanie zależnosci od stanu nie tylko dla wyrazu wolnego, ale również dla współczynnika żeby zobaczyć czy są stany mniej i bardziej homofobiczne
+
+```{r}
+fit_slopes <- brm(
+  removed ~ homosexuality + sexexp + violence + antifamily + (1 + homosexuality | state),
+  data = df_books,
+  family = bernoulli(),
+  control = list(adapt_delta = 0.95), 
+  cores = 1,
+  iter = 4000,
+  file = "banning_slopes"
+)
+summary(fit_slopes)
+```
+
+```{r}
+top_states <- coefs_state %>% top_n(15, Estimate)
+bottom_states <- coefs_state %>% top_n(-15, Estimate)
+plot_subset <- bind_rows(top_states, bottom_states) %>% distinct()
+
+
+plot_data_sim <- plot_subset %>%
+  rowwise() %>%
+  mutate(sim_values = list(rnorm(1000, mean = Estimate, sd = Est.Error))) %>%
+  unnest(sim_values)
+
+ggplot(plot_data_sim, aes(x = sim_values, y = reorder(state, Estimate), fill = stat(x) > 0)) +
+  geom_density_ridges_gradient(scale = 2, rel_min_height = 0.01, color = "white") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+  scale_fill_manual(values = c("gray70", "#CB454A"), labels = c("Brak wpływu/Ujemny", "Zwiększa ryzyko")) +
+  labs(
+    title = "Siła wpływu wątku LGBTQ+ na usunięcie książki",
+    subtitle = "Pokazano 30 najbardziej skrajnych stanów",
+    x = "Wpływ (Log-Odds)",
+    y = NULL,
+    fill = "Wpływ > 0"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+### Dodanie strony politycznej stanu jako kolejny poziom w hierarchii
+
+```{r}
+party_data <- data.frame(
+  state = c("TX", "FL", "MO", "UT", "PA", "VA", "SC", "WI", "GA", "TN", "AK", "KS", "OK"),
+  party = c("Rep", "Rep", "Rep", "Rep", "Dem", "Dem", "Rep", "Dem", "Dem", "Rep", "Rep", "Rep", "Rep")
+)
+df_books_party <- df_books |>
+  left_join(party_data, by = "state") |>
+  na.omit() 
+head(df_books_party)
+```
+
+```{r}
+fit_party_level <- brm(
+  removed ~ homosexuality + sexexp + violence + antifamily + (1 | party/state),
+  data = df_books_party,
+  family = bernoulli(),
+  iter = 8000, 
+  warmup = 3000,
+  control = list(adapt_delta = 0.9999, max_treedepth = 15),
+  file = "banning_party_level3"
+)
+
+summary(fit_party_level)
+```
+
+```{r}
+ests_raw <- coef(fit_party_level)$`party:state`[, , "Intercept"] %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("group_id")
+
+plot_data <- ests_raw %>%
+  mutate(
+    state = str_sub(group_id, -2),
+    party = str_sub(group_id, 1, -4) 
+  ) %>%
+  filter(party %in% c("Rep", "Dem")) %>% 
+  arrange(Estimate)
+ggplot(plot_data, aes(x = Estimate, y = reorder(state, Estimate), color = party)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_linerange(aes(xmin = Q2.5, xmax = Q97.5), size = 0.5, alpha = 0.6) +
+  geom_linerange(aes(xmin = Estimate - Est.Error, xmax = Estimate + Est.Error), size = 2) +
+  geom_point(size = 2, color = "white") + 
+  geom_point(size = 1) + 
+  scale_color_manual(values = c("Dem" = "#2E74C0", "Rep" = "#CB454A")) +
+  
+  labs(
+    title = "Ranking stanów",
+    x = "Skłonność do usuwania",
+    y = NULL,
+    color = "Partia"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "top",
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9)
+  )
+```
+
+#### Diagnoza MMC
+
+##### Przypadek 1
+
+```{r}
+mcmc_plot(fit_slopes, type = "trace", variable = "^sd_", regex = TRUE) +
+  ggtitle("Ślady łańcuchów: Odchylenia standardowe (Case 1)")
+
+mcmc_plot(fit_slopes, type = "acf", variable = "^sd_", regex = TRUE) +
+  ggtitle("Autokorelacja parametrów wariancji (Case 1)")
+
+mcmc_plot(fit_slopes, type = "rhat") +
+  ggtitle("Statystyka R-hat (Zbieżność) - Case 1")
+
+mcmc_plot(fit_slopes, type = "neff") +
+  ggtitle("Efektywna liczba próbek (ESS) - Case 1")
+```
+
+##### Przypadek 2
+
+```{r}
+mcmc_plot(fit_party_level, type = "trace", variable = "^sd_", regex = TRUE) +
+  ggtitle("Ślady łańcuchów: Parametry hierarchii (Case 2)")
+
+mcmc_plot(fit_party_level, type = "areas", variable = "^sd_", regex = TRUE) +
+  ggtitle("Rozkład odchyleń standardowych grup (Case 2)")
+
+pairs(fit_party_level, pars = c("sd_party__Intercept", "sd_party:state__Intercept"), exact_match = TRUE)
+
+mcmc_plot(fit_party_level, type = "rhat") +
+  ggtitle("Statystyka R-hat (Zbieżność) - Case 2")
+```
