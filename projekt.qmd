@@ -43,41 +43,6 @@ df_books <- book_banning_raw |>
 head(df_books)
 ```
 
-```{stan output.var="book_banning_model"}
-data {
-  int<lower=0> N;              
-  int<lower=0> J;            
-  int<lower=1, upper=J> state[N]; 
-  int<lower=0, upper=1> y[N]; 
-  vector[N] homosexuality;    
-}
-
-parameters {
-  real beta_homo;              
-  vector[J] alpha;             
-  real mu_alpha;               
-  real<lower=0> sigma_alpha;   
-}
-
-model {
-  mu_alpha ~ normal(0, 10);
-  beta_homo ~ normal(0, 5);
-  sigma_alpha ~ cauchy(0, 2); 
-  
-  alpha ~ normal(mu_alpha, sigma_alpha);
-
-  y ~ bernoulli_logit(alpha[state] + beta_homo * homosexuality);
-}
-
-generated quantities {
-  vector[N] log_lik;
-  for (n in 1:N) {
-    log_lik[n] = bernoulli_logit_lpmf(y[n] | alpha[state[n]] + beta_homo * homosexuality[n]);
-  }
-}
-
-```
-
 ## Definicja modeli
 
 $$
@@ -87,25 +52,6 @@ y_i & \sim \text{Bernoulli}(p_i) \\
 \alpha_j & \sim \text{Normal}(\mu_\alpha, \sigma_{state})
 \end{aligned}
 $$
-
-```{r}
-stan_data <- list(
-  N = nrow(df_books),
-  J = length(unique(df_books$state)),
-  state = as.integer(df_books$state),
-  y = df_books$removed,
-  homosexuality = as.numeric(df_books$homosexuality)
-)
-
-fit_stan <- sampling(
-  object = book_banning_model,  
-  data = stan_data,
-  iter = 4000,
-  chains = 4
-)
-
-print(fit_stan, pars = c("beta_homo", "mu_alpha", "sigma_alpha"))
-```
 
 ```{r}
 fit_simple <- brm(
@@ -180,10 +126,6 @@ loo_compare(loo_simple, loo_hier)
 ```
 
 Po porównaniu modelu hierarchicznego i prostego przy użyciu kryterium LOO jednoznacznie widać, że model hierarchiczny wypada znacznie lepiej. Wskazują na to wartości zawarte w tabeli, gdzie zarówno dla różnicy i błędu standardowego różnicy model hierarchiczny ma wartości 0, a błędy modelu prostego są wyraźne. Znaczy to, że uwzględnienie specyfiki poszczególnych stanów jest kluczowe dla poprawnego modelowania zjawiska cenzury książek. Model hierarchiczny lepiej przewiduje nowe dane niż model, traktujący wszystkie stany jednocześnie.
-
-```{r}
-bayes_factor(fit_hier, fit_simple)
-```
 
 ```{r}
 plot(conditional_effects(fit_hier, effects = "sexexp"), ask = FALSE)
@@ -267,35 +209,6 @@ rope(fit_hier, range = c(-0.1, 0.1)) |> plot()
 ## Diagnostyka MCMC
 
 ```{r}
-traceplot(fit_stan, pars = c("beta_homo", "mu_alpha", "sigma_alpha"), inc_warmup = FALSE)
-
-
-posterior_array <- as.array(fit_stan)
-
-mcmc_trace(posterior_array, pars = c("beta_homo", "mu_alpha", "sigma_alpha")) +
-  ggtitle("Trace plots")
-```
-
-Wykresy śladu raczej wskazują na pożądaną stacjonarność. Łańcuchy są dobrze wymieszane i oscylują wokół średniej, nie odbiegając od niej. Świadczy to o tym, że osiągnęliśmy zbieżność algorytmu próbkującego i stabliność oszacowań.
-
-```{r}
-mcmc_areas(
-  posterior_array, 
-  pars = c("beta_homo", "mu_alpha", "sigma_alpha"),
-  prob = 0.8 
-) + ggtitle("Areas")
-```
-
-Widać, że sigma_alpha odpowiedzialne za odchylenie stanów jest wyraźnie dodatnie, co wskazuje, że stany istotnie się od siebie różnią. Oczywiście, wartość mogłaby być jeszcze bardziej przesunięta w prawo, ale nawet w obecnej sytuacji jest to czynnik istotny. Parametr mu_alpha, czyli ten który odpowiada za średni poziom cenzury danego stanu jest ujemny co wskazuje, że bazowa szansa na zakazanie książki jest raczej niska.
-
-```{r}
-mcmc_acf(posterior_array, pars = c("beta_homo", "mu_alpha", "sigma_alpha")) +
-  ggtitle("ACF")
-```
-
-Tutaj na wykresach widzimy, że w większości przypadków notujemy gwałtowny spadek korelacji już po pierwszym opóźnieniu. Wskazuje to na to, że próbki które były używane są niezleżne, a przestrzeń parametrów została efektywnie zeksplorowana.
-
-```{r}
 pp_check(fit_hier, type = "bars", ndraws = 100) + 
   ggtitle("PPC - Wykres słupkowy")
 ```
@@ -318,6 +231,9 @@ fit_slopes <- brm(
 )
 summary(fit_slopes)
 ```
+
+W prostym modelu `homosexuality` nie wyszło istotne i można by smutno uznać, że nie ma znaczenia.
+W tym modelu jednak okazuje się, że istotne jest, ale tylko lokalnie. Średnia (`0.22`) jest myląca, bo miesza stany liberalne (gdzie wpływ może być ujemny) z konserwatywnymi (gdzie jest silnie dodatni). Parametr `sd(homosexuality)` to dowód na różnorodność.
 
 ```{r}
 top_states <- coefs_state %>% top_n(15, Estimate)
@@ -349,8 +265,8 @@ ggplot(plot_data_sim, aes(x = sim_values, y = reorder(state, Estimate), fill = s
 
 ```{r}
 party_data <- data.frame(
-  state = c("TX", "FL", "MO", "UT", "PA", "VA", "SC", "WI", "GA", "TN", "AK", "KS", "OK"),
-  party = c("Rep", "Rep", "Rep", "Rep", "Dem", "Dem", "Rep", "Dem", "Dem", "Rep", "Rep", "Rep", "Rep")
+  state = c("FL", "MO", "UT", "PA", "VA", "SC", "WI", "GA", "TN", "AK", "KS", "OK"),
+  party = c("Rep", "Rep", "Rep", "Dem", "Dem", "Rep", "Dem", "Dem", "Rep", "Rep", "Rep", "Rep")
 )
 df_books_party <- df_books |>
   left_join(party_data, by = "state") |>
@@ -406,6 +322,42 @@ ggplot(plot_data, aes(x = Estimate, y = reorder(state, Estimate), color = party)
   )
 ```
 
+```{r}
+ests_raw <- coef(fit_party_level)$`party:state`[, , "Intercept"] %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("group_id")
+
+plot_data <- ests_raw %>%
+  mutate(
+    state = str_sub(group_id, -2),
+    party = str_sub(group_id, 1, -4) 
+  ) %>%
+  filter(party %in% c("Rep", "Dem")) %>% 
+  arrange(Estimate)
+ggplot(plot_data, aes(x = Estimate, y = reorder(state, Estimate), color = party)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_linerange(aes(xmin = Q2.5, xmax = Q97.5), size = 0.5, alpha = 0.6) +
+  geom_linerange(aes(xmin = Estimate - Est.Error, xmax = Estimate + Est.Error), size = 2) +
+  geom_point(size = 2, color = "white") + 
+  geom_point(size = 1) + 
+  scale_color_manual(values = c("Dem" = "#2E74C0", "Rep" = "#CB454A")) +
+  
+  labs(
+    title = "Ranking stanów",
+    x = "Skłonność do usuwania",
+    y = NULL,
+    color = "Partia"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "top",
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9)
+  )
+```
+
+Choć podział partyjny (Demokraci vs Republikanie) jest silnym predyktorem cenzury, istnieją istotne wyjątki lokalne, co uzasadnia stosowanie modelu wielopoziomowego (hierarchicznego) zamiast prostego modelu liniowego.
+
 #### Diagnoza MMC
 
 ##### Przypadek 1
@@ -424,6 +376,18 @@ mcmc_plot(fit_slopes, type = "neff") +
   ggtitle("Efektywna liczba próbek (ESS) - Case 1")
 ```
 
+Przeprowadzono kompleksową diagnostykę procesów Markowa (MCMC) dla kluczowego modelu w badaniu. Wyniki potwierdzają pełną poprawność techniczną symulacji:
+
+1.  **Stabilność łańcuchów (Trace Plots):** Wykresy śladu dla parametrów wariancji (`sd_state`) wykazują pożądaną stacjonarność i dobre wymieszanie (mixing). Brak widocznych trendów czy dryfu świadczy o osiągnięciu rozkładu stacjonarnego.
+
+2.  **Brak autokorelacji (ACF):** Funkcja autokorelacji wygasza się błyskawicznie (już przy pierwszych opóźnieniach), co gwarantuje niezależność generowanych próbek.
+
+3.  **Statystyka Gelmana-Rubina (**$\hat{R}$): Dla wszystkich parametrów modelu wartość $\hat{R}$ wynosi 1.00 (zera odchyleń powyżej progu 1.05), co jest ostatecznym dowodem na zbieżność łańcuchów.
+
+4.  **Efektywność próbkowania (ESS):** Stosunek efektywnej wielkości próby do całkowitej liczby iteracji ($N_{eff}/N$) utrzymuje się na bardzo wysokim poziomie (\>0.5), co zapewnia wysoką precyzję oszacowań błędów standardowych.
+
+**Konkluzja:** Model jest stabilny numerycznie, a uzyskane estymaty są wiarygodne i mogą stanowić podstawę do wnioskowania o różnicach między stanami.
+
 ##### Przypadek 2
 
 ```{r}
@@ -438,3 +402,83 @@ pairs(fit_party_level, pars = c("sd_party__Intercept", "sd_party:state__Intercep
 mcmc_plot(fit_party_level, type = "rhat") +
   ggtitle("Statystyka R-hat (Zbieżność) - Case 2")
 ```
+
+Diagnostyka dla modelu zagnieżdżonego (Party/State) potwierdza poprawność obliczeń, jednocześnie ujawniając naturalną niepewność wynikającą ze struktury danych.
+
+1.  **Statystyka R-hat:** Wartość $\hat{R}$ dla wszystkich parametrów wynosi 1.00. Oznacza to, że łańcuchy są nierozróżnialne i model osiągnął pełną zbieżność.
+
+2.  **Analiza parametrów wariancji (Trace & Areas):**
+
+    -   Dla parametru `sd_party:state_Intercept` (zmienność stanów wewnątrz partii) obserwujemy wąski rozkład a posteriori i bardzo stabilne ślady łańcuchów. Model precyzyjnie oszacował lokalną specyfikę stanów.
+
+    -   Dla parametru `sd_party_Intercept` (zmienność między partiami) rozkład jest wyraźnie szerszy (tzw. heavy tail). Jest to oczekiwane zachowanie bayesowskie: model "przyznaje", że estymacja wariancji na podstawie tylko dwóch grup (Demokraci vs Republikanie) jest obarczona większą niepewnością. Mimo to, łańcuchy pozostają stabilne i dobrze wymieszane.
+
+**Wniosek:** Mimo ograniczonej liczby grup na najwyższym poziomie hierarchii (N=2), model zachowuje stabilność numeryczną i poprawnie propaguje niepewność oszacowania na niższe poziomy analizy.
+
+```{r}
+# --- SYMULACJA: Kansas vs Oregon ---
+
+new_data_sim <- data.frame(
+  state = c("KS", "OR"),
+  homosexuality = c(1, 1),
+  sexexp = c(0, 0),
+  violence = c(0, 0),
+  antifamily = c(0, 0)
+)
+
+# Predykcja
+preds <- posterior_epred(fit_slopes, newdata = new_data_sim)
+
+colnames(preds) <- c("Kansas (KS)", "Oregon (OR)")
+
+p_KS <- mean(preds[, 1])
+p_OR <- mean(preds[, 2])
+
+mcmc_areas(preds, prob = 0.8) +
+  ggtitle("Symulacja: Szansa usunięcia książki LGBTQ+") +
+  xlab("Prawdopodobieństwo usunięcia (0 = 0%, 1 = 100%)") +
+  theme_minimal()
+
+cat(sprintf("Szansa usunięcia w Kansas: %.1f%%\nSzansa usunięcia w Oregonie: %.1f%%", p_KS * 100, p_OR * 100))
+```
+
+```{r}
+# --- FINALNY EKSPERYMENT: Czy Przemoc jest ponadpartyjna? ---
+
+# Definiujemy 4 scenariusze
+# 1. Kansas - Książka LGBTQ (bez przemocy)
+# 2. Kansas - Książka Brutalna (bez LGBTQ)
+# 3. Oregon - Książka LGBTQ (bez przemocy)
+# 4. Oregon - Książka Brutalna (bez LGBTQ)
+
+experiment_data <- data.frame(
+  state = c("KS", "KS", "OR", "OR"),
+  homosexuality = c(1, 0, 1, 0),
+  violence = c(0, 1, 0, 1),
+  sexexp = c(0, 0, 0, 0), 
+  antifamily = c(0, 0, 0, 0)
+)
+
+preds_exp <- posterior_epred(fit_slopes, newdata = experiment_data)
+
+colnames(preds_exp) <- c("Kansas: LGBTQ", "Kansas: Przemoc", "Oregon: LGBTQ", "Oregon: Przemoc")
+
+mcmc_intervals(preds_exp, prob = 0.8, prob_outer = 0.95) +
+  ggtitle("Porównanie: Co najbardziej oburza w Kansas, a co w Oregonie?") +
+  xlab("Prawdopodobieństwo usunięcia książki") +
+  theme_minimal()
+
+print(colMeans(preds_exp))
+```
+
+Oregon zdaje się być wyjątkowym stanem, w którym wolność słowa jest szczególnie ceniona. Ciężko jest tam usunąć jakąkolwiek książkę, nawet taką z dużą ilością przemocy, która jest powszechnie tępiona w USA.
+
+Przeprowadzona analiza bayesowska ujawniła, że mechanizm usuwania książek z amerykańskich bibliotek nie jest jednolity, lecz podlega silnej polaryzacji geograficznej i politycznej.
+
+1.  **Siła Przemocy:** Jedynym uniwersalnym czynnikiem ryzyka, działającym ponad podziałami stanowymi, jest obecność przemocy. Brutalność w literaturze jest cenzurowana systemowo.
+
+2.  **Polaryzacja wokół LGBTQ+:** Tematyka homoseksualna jest "papierkiem lakmusowym" podziałów kulturowych. Model ze zmiennymi nachyleniami wykazał, że w wielu stanach wpływ ten jest neutralny, podczas gdy w innych stanowi główny motor cenzury.
+
+3.  **Dowód z Symulacji:** Przeprowadzona symulacja kontrfaktyczna dla stanów Kansas i Oregon obnażyła skalę nierówności. Ta sama książka o tematyce LGBTQ+ w Oregonie jest bezpieczna (ryzyko usunięcia \<10%), podczas gdy w Kansas jej usunięcie jest bardziej prawdopodobne niż pozostawienie (\>58%).
+
+**Konkluzja:** Cenzura w USA ma charakter "kodowo-pocztowy". Decyzja o dostępności literatury zależy w większym stopniu od lokalnego klimatu politycznego (uchwyconego w modelu hierarchicznym) niż od obiektywnych cech samej książki. Ignorowanie struktury hierarchicznej danych prowadziłoby do błędnych wniosków o "umiarkowanym" poziomie cenzury, maskując radykalne działania w konkretnych regionach.
